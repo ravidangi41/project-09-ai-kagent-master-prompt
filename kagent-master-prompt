@@ -1,0 +1,214 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+# ==========================================================
+# PROJECT 09: GKE + OLLAMA GEMMA 4 + KAGENT + SUBSTRATE
+# Existing cluster and PostgreSQL PVC are NOT deleted.
+# ==========================================================
+
+PROJECT_ID="project-183f4f07-1108-4c56-ae4"
+ZONE="us-central1-a"
+CLUSTER="project09-kagent"
+K8S_VERSION="1.37.3-gke.1303000"
+MACHINE_TYPE="e2-standard-16"
+KAGENT_VERSION="v1.1.0"
+
+echo "========== STEP 1: CHECK ENVIRONMENT =========="
+
+command -v gcloud >/dev/null || { echo "ERROR: gcloud missing. Run in Google Cloud Shell."; exit 1; }
+command -v kubectl >/dev/null || { echo "ERROR: kubectl missing."; exit 1; }
+command -v curl >/dev/null || { echo "ERROR: curl missing."; exit 1; }
+
+gcloud config set project "$PROJECT_ID"
+
+if ! gcloud auth list --filter=status:ACTIVE --format="value(account)" | grep -q .; then
+  echo "ERROR: Sign in to Google Cloud Shell first."
+  exit 1
+fi
+
+echo "Project: $PROJECT_ID"
+echo "Zone: $ZONE"
+echo "New cluster: $CLUSTER"
+echo "Old cluster will NOT be deleted."
+
+if gcloud container clusters describe "$CLUSTER" \
+  --zone "$ZONE" --project "$PROJECT_ID" >/dev/null 2>&1; then
+  echo "ERROR: Cluster $CLUSTER already exists."
+  echo "Stopping to avoid overwriting an existing cluster."
+  exit 1
+fi
+
+echo "========== STEP 2: CREATE GKE 1.37 CLUSTER =========="
+
+gcloud container clusters create "$CLUSTER" \
+  --project="$PROJECT_ID" \
+  --zone="$ZONE" \
+  --cluster-version="$K8S_VERSION" \
+  --machine-type="$MACHINE_TYPE" \
+  --num-nodes=1 \
+  --disk-type=pd-balanced \
+  --disk-size=100 \
+  --enable-ip-alias \
+  --enable-autorepair
+
+echo "========== STEP 3: CONNECT KUBECTL =========="
+
+gcloud container clusters get-credentials "$CLUSTER" \
+  --project="$PROJECT_ID" \
+  --zone="$ZONE"
+
+kubectl wait --for=condition=Ready nodes --all --timeout=15m
+kubectl get nodes -o wide
+
+echo "========== STEP 4: INSTALL KAGENT CLI 1.1.0 =========="
+
+curl -fsSL https://kagent.dev/install | bash -s -- --version "$KAGENT_VERSION"
+
+export PATH="$HOME/.local/bin:$HOME/bin:$PATH"
+hash -r
+
+if ! command -v kagent >/dev/null; then
+  echo "ERROR: KAgent CLI installation failed."
+  exit 1
+fi
+
+kagent version || true
+
+echo "========== STEP 5: INSTALL KAGENT + SUBSTRATE =========="
+
+# Dummy key is only for initial OpenAI-compatible secret.
+# Actual model configuration will point to local Ollama.
+export OPENAI_API_KEY="project09-local-placeholder-key"
+
+kagent install
+
+echo "========== STEP 6: WAIT FOR KAGENT COMPONENTS =========="
+
+kubectl get namespaces
+
+kubectl wait --for=condition=Ready pods \
+  --all -n kagent --timeout=20m || true
+
+kubectl get pods -A -o wide
+
+echo "========== STEP 7: DEPLOY OLLAMA + GEMMA 4 =========="
+
+kubectl create namespace default --dry-run=client -o yaml | kubectl apply -f -
+
+cat <<'YAML' | kubectl apply -f -
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: ollama-models
+  namespace: default
+spec:
+  accessModes:
+    - ReadWriteOnce
+  storageClassName: standard-rwo
+  resources:
+    requests:
+      storage: 30Gi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: ollama-service
+  namespace: default
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: ollama-service
+  template:
+    metadata:
+      labels:
+        app: ollama-service
+    spec:
+      containers:
+        - name: ollama
+          image: ollama/ollama:latest
+          ports:
+            - containerPort: 11434
+          resources:
+            requests:
+              cpu: "3"
+              memory: 8Gi
+            limits:
+              cpu: "4"
+              memory: 12Gi
+          volumeMounts:
+            - name: ollama-models
+              mountPath: /root/.ollama
+      volumes:
+        - name: ollama-models
+          persistentVolumeClaim:
+            claimName: ollama-models
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: ollama-internal-svc
+  namespace: default
+spec:
+  selector:
+    app: ollama-service
+  ports:
+    - name: http
+      port: 11434
+      targetPort: 11434
+  type: ClusterIP
+YAML
+
+echo "========== STEP 8: WAIT FOR OLLAMA =========="
+
+kubectl rollout status deployment/ollama-service \
+  -n default --timeout=30m
+
+kubectl exec deployment/ollama-service -n default -- \
+  ollama pull gemma4:e4b
+
+echo "========== STEP 9: CONFIGURE KAGENT MODEL =========="
+
+kubectl create secret generic kagent-openai \
+  --namespace kagent \
+  --from-literal=OPENAI_API_KEY=local-ollama-placeholder \
+  --dry-run=client -o yaml | kubectl apply -f -
+
+cat <<'YAML' | kubectl apply -f -
+apiVersion: api.kagent.dev/v1alpha3
+kind: ModelConfig
+metadata:
+  name: default-model-config
+  namespace: kagent
+spec:
+  provider: OpenAI
+  model: gemma4:e4b
+  apiKeySecret: kagent-openai
+  apiKeySecretKey: OPENAI_API_KEY
+  openAI:
+    baseUrl: http://ollama-internal-svc.default.svc.cluster.local:11434/v1
+YAML
+
+echo "========== STEP 10: FINAL STATUS =========="
+
+kubectl get pods -n ate-system -o wide
+kubectl get pods -n kagent -o wide
+kubectl get pods -n default -o wide
+
+echo
+echo "========== SERVICES =========="
+kubectl get svc -n kagent
+kubectl get svc -n default
+
+echo
+echo "========== MODEL CHECK =========="
+kubectl exec deployment/ollama-service -n default -- ollama list
+
+echo
+echo "========== KAGENT UI =========="
+echo "Run this command in another Cloud Shell tab:"
+echo "kubectl port-forward -n kagent svc/kagent-ui 8080:8080"
+echo
+echo "Then open: http://localhost:8080"
+echo
+echo "PROJECT 09 INSTALL SCRIPT FINISHED."
